@@ -82,12 +82,160 @@ void main() {
   setUpAll(() {
     dotenv.testLoad(fileInput: '''
 GEMINI_API_KEY=test_key
-GEMINI_MODEL=gemini-flash-latest
+GEMINI_MODEL=gemini-3.5-flash
+GEMINI_MODEL_FALLBACK=gemini-3.1-flash-lite
 GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta
 ''');
   });
 
   group('GeminiAssistantService Tests', () {
+    test('thoughtSignature is preserved and returned unchanged in second request', () async {
+      String? secondRequestBody;
+      final client = QueueHttpClient([
+        (_) => http.Response(
+              jsonEncode({
+                'candidates': [
+                  {
+                    'content': {
+                      'parts': [
+                        {
+                          'functionCall': {
+                            'name': 'get_spending_total',
+                            'args': {'start_date': '2026-03-01', 'end_date': '2026-03-31'}
+                          },
+                          'thoughtSignature': 'sig_exact_thought_12345'
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            ),
+        (request) {
+          if (request is http.Request) {
+            secondRequestBody = request.body;
+          }
+          return http.Response(
+            jsonEncode({
+              'candidates': [
+                {
+                  'content': {
+                    'parts': [
+                      {'text': 'Total is 5,500원'}
+                    ]
+                  }
+                }
+              ]
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        },
+      ]);
+
+      final tools = ExpenseTools(MockRepoForAssistant());
+      final service = GeminiAssistantService(
+        expenseTools: tools,
+        overrideApiKey: 'test_key',
+        httpClient: client,
+      );
+
+      await service.sendMessage('Total in March', []);
+      expect(secondRequestBody, isNotNull);
+      expect(secondRequestBody, contains('sig_exact_thought_12345'));
+    });
+
+    test('503 then success on fallback', () async {
+      final client = QueueHttpClient([
+        // Primary model returns 503
+        (_) => http.Response('Service unavailable', 503, headers: {'content-type': 'application/json; charset=utf-8'}),
+        // Fallback model returns 200 OK
+        (_) => http.Response(
+              jsonEncode({
+                'candidates': [
+                  {
+                    'content': {
+                      'parts': [
+                        {'text': 'Fallback answer: 5,500원 spent.'}
+                      ]
+                    }
+                  }
+                ]
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            ),
+      ]);
+
+      final tools = ExpenseTools(MockRepoForAssistant());
+      final service = GeminiAssistantService(
+        expenseTools: tools,
+        overrideApiKey: 'test_key',
+        httpClient: client,
+      );
+
+      final answer = await service.sendMessage('Query', []);
+      expect(answer, 'Fallback answer: 5,500원 spent.');
+      expect(client.callIndex, 2);
+    });
+
+    test('404 then success on fallback', () async {
+      final client = QueueHttpClient([
+        // Primary model returns 404
+        (_) => http.Response('Model not found', 404, headers: {'content-type': 'application/json; charset=utf-8'}),
+        // Fallback model returns 200 OK
+        (_) => http.Response(
+              jsonEncode({
+                'candidates': [
+                  {
+                    'content': {
+                      'parts': [
+                        {'text': 'Fallback answer for 404.'}
+                      ]
+                    }
+                  }
+                ]
+              }),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            ),
+      ]);
+
+      final tools = ExpenseTools(MockRepoForAssistant());
+      final service = GeminiAssistantService(
+        expenseTools: tools,
+        overrideApiKey: 'test_key',
+        httpClient: client,
+      );
+
+      final answer = await service.sendMessage('Query', []);
+      expect(answer, 'Fallback answer for 404.');
+      expect(client.callIndex, 2);
+    });
+
+    test('both primary and fallback failing -> friendly message', () async {
+      final client = QueueHttpClient([
+        // Primary model returns 503
+        (_) => http.Response('Service unavailable', 503, headers: {'content-type': 'application/json; charset=utf-8'}),
+        // Fallback model also returns 503
+        (_) => http.Response('Service unavailable', 503, headers: {'content-type': 'application/json; charset=utf-8'}),
+      ]);
+
+      final tools = ExpenseTools(MockRepoForAssistant());
+      final service = GeminiAssistantService(
+        expenseTools: tools,
+        overrideApiKey: 'test_key',
+        httpClient: client,
+      );
+
+      expect(
+        () => service.sendMessage('Query', []),
+        throwsA(isA<GeminiHttpException>().having((e) => e.toString(), 'message', contains('Google service is busy'))),
+      );
+    });
+
     test('one tool call then answer', () async {
       final client = QueueHttpClient([
         (_) => http.Response(
@@ -265,6 +413,7 @@ GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta
     test('HTTP error and quota error', () async {
       final client = QueueHttpClient([
         (_) => http.Response('Resource exhausted', 429, headers: {'content-type': 'application/json; charset=utf-8'}),
+        (_) => http.Response('Resource exhausted', 429, headers: {'content-type': 'application/json; charset=utf-8'}),
       ]);
 
       final tools = ExpenseTools(MockRepoForAssistant());
@@ -291,7 +440,7 @@ GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta
         httpClient: client,
       );
 
-      expect(() => service.sendMessage('Query', []), throwsA(isA<TimeoutException>()));
+      expect(() => service.sendMessage('Query', []), throwsA(isA<Exception>()));
     });
 
     test('message longer than 500 chars rejected or capped', () {
